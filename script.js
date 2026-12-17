@@ -12,23 +12,7 @@ const FALLBACK_QR_SVG = `data:image/svg+xml;utf8,${encodeURIComponent(`
     </g>
   </svg>`)}`;
 
-// AKUN DEMO UNTUK PENGUJIAN MULTI-PERAN (ADMIN & PELANGGAN)
-const DEMO_ACCOUNTS = [
-  {
-    user: 'admin',
-    email: 'admin@toptap.id',
-    pass: 'admin123',
-    name: 'Admin TopTap',
-    role: 'admin'
-  },
-  {
-    user: 'pelanggan',
-    email: 'user@gmail.com',
-    pass: 'user123',
-    name: 'Pelanggan TopTap',
-    role: 'customer'
-  }
-];
+const API_URL = 'api.php';
 
 // DAFTAR GAME DENGAN GAMBAR LOKAL DI FOLDER "gambar game"
 const GAMES = [
@@ -49,7 +33,6 @@ const PACKS = [
   [1000, 248000]
 ];
 
-// METODE PEMBAYARAN: QRIS, E-WALLET, VIRTUAL ACCOUNT
 const PAY_METHODS = {
   qris: [
     { id: 'qris_all', name: 'QRIS Instan', desc: 'Semua Bank & E-Wallet', type: 'pct', fee: 0.007 }
@@ -68,7 +51,6 @@ const PAY_METHODS = {
   ]
 };
 
-// DATA LEADERBOARD 3 PERIODE
 const LEADERBOARD_GROUPS = [
   {
     title: 'Top 10 - Hari Ini',
@@ -255,7 +237,39 @@ function loadStorage(key, fallback) {
 function saveStorage(key, value) {
   try {
     localStorage.setItem(key, JSON.stringify(value));
-  } catch { /* ignore storage quota errors */ }
+  } catch { /* ignore */ }
+}
+
+async function callBackend(action, payload = null) {
+  const options = payload !== null
+    ? {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload)
+      }
+    : { method: 'GET', credentials: 'same-origin' };
+  const res = await fetch(`${API_URL}?action=${encodeURIComponent(action)}`, options);
+
+  let data;
+  try {
+    data = await res.json();
+  } catch {
+    throw new Error('Respons backend tidak valid. Periksa server PHP dan database.');
+  }
+
+  if (!res.ok || !data || data.ok !== true) {
+    const fallbackMessages = {
+      401: 'Sesi tidak valid atau kredensial salah. Silakan masuk kembali.',
+      403: 'Akses ditolak untuk tindakan ini.',
+      405: 'Metode permintaan tidak diizinkan.',
+      415: 'Format permintaan tidak didukung.',
+      422: 'Data yang dikirim tidak valid.'
+    };
+    throw new Error(data?.message || fallbackMessages[res.status] || 'Permintaan backend gagal.');
+  }
+
+  return data;
 }
 
 let TRANSACTIONS = loadStorage('toptap_transactions', DEFAULT_TRANSACTIONS);
@@ -266,7 +280,7 @@ const $ = s => document.querySelector(s);
 
 let state = {
   lang: 'id',
-  user: loadStorage('toptap_user', null),
+  user: null,
   game: GAMES[0],
   packIdx: 1,
   payCat: 'qris',
@@ -337,7 +351,7 @@ function syncAuthUI() {
 function renderAdminDashboard() {
   const totalRevenue = TRANSACTIONS
     .filter(t => t.status !== 'Dibatalkan')
-    .reduce((sum, t) => sum + t.total, 0);
+    .reduce((sum, t) => sum + Number(t.total), 0);
 
   $('#adminStats').innerHTML = `
     <div class="admin-stat-box">
@@ -386,11 +400,20 @@ function renderAdminDashboard() {
   `).join('') : '<p style="color:var(--mute);font-size:13.5px">Belum ada tiket bantuan masuk.</p>';
 }
 
-document.addEventListener('change', e => {
+document.addEventListener('change', async e => {
   const sel = e.target.closest('.status-select');
   if (!sel) return;
   const idx = +sel.dataset.trxIdx;
   if (TRANSACTIONS[idx]) {
+    const previousStatus = TRANSACTIONS[idx].status;
+    try {
+      await callBackend('update_status', { inv: TRANSACTIONS[idx].inv, status: sel.value });
+    } catch (error) {
+      sel.value = previousStatus;
+      window.alert(error.message);
+      return;
+    }
+
     TRANSACTIONS[idx].status = sel.value;
     saveStorage('toptap_transactions', TRANSACTIONS);
     renderAdminDashboard();
@@ -400,9 +423,17 @@ document.addEventListener('change', e => {
   }
 });
 
-$('#resetDemoBtn').onclick = () => {
-  TRANSACTIONS = JSON.parse(JSON.stringify(DEFAULT_TRANSACTIONS));
-  TICKETS = JSON.parse(JSON.stringify(DEFAULT_TICKETS));
+$('#resetDemoBtn').onclick = async () => {
+  let resetData;
+  try {
+    resetData = await callBackend('reset_demo', {});
+  } catch (error) {
+    window.alert(error.message);
+    return;
+  }
+
+  TRANSACTIONS = resetData.transactions;
+  TICKETS = resetData.tickets;
   saveStorage('toptap_transactions', TRANSACTIONS);
   saveStorage('toptap_tickets', TICKETS);
   renderRecentChips();
@@ -737,7 +768,7 @@ $('#gameGrid').onclick = e => {
 $('#q').oninput = e => renderGames(e.target.value);
 $('#artSearch').oninput = e => renderArticles(e.target.value);
 
-// ALUR PEMBAYARAN -> PEMBUATAN PESANAN
+// ALUR PEMBAYARAN -> SIMPAN KE DATABASE BACKEND
 $('#orderCard').onsubmit = e => {
   e.preventDefault();
   if (state.user?.role === 'admin') return;
@@ -829,7 +860,7 @@ $('#orderCard').onsubmit = e => {
     };
   }
 
-  $('#confirmPayBtn').onclick = () => {
+  $('#confirmPayBtn').onclick = async () => {
     let payMethodLabel = bill.method.name;
 
     if (state.payCat === 'ewallet') {
@@ -876,6 +907,14 @@ $('#orderCard').onsubmit = e => {
       status: 'Pesanan Selesai (Item Terkirim)',
       time: new Date().toLocaleString('id-ID', { day: '2-digit', month: 'short', year: 'numeric', hour: '2-digit', minute: '2-digit' }) + ' WIB'
     };
+
+    try {
+      await callBackend('create_transaction', newTrx);
+    } catch (error) {
+      window.alert(error.message);
+      return;
+    }
+
     TRANSACTIONS.unshift(newTrx);
     saveStorage('toptap_transactions', TRANSACTIONS);
     renderRecentChips();
@@ -948,7 +987,7 @@ document.addEventListener('click', e => {
   `);
 });
 
-// LOGIN AKUN (VALIDASI ADMIN & PELANGGAN)
+// LOGIN AKUN VIA BACKEND DATABASE
 $('#authBtn').onclick = () => {
   if (state.user) {
     const isAdmin = state.user.role === 'admin';
@@ -972,7 +1011,14 @@ $('#authBtn').onclick = () => {
       };
     }
 
-    $('#logoutBtn').onclick = () => {
+    $('#logoutBtn').onclick = async () => {
+      try {
+        await callBackend('logout', {});
+      } catch (error) {
+        window.alert(error.message);
+        return;
+      }
+
       state.user = null;
       saveStorage('toptap_user', null);
       syncAuthUI();
@@ -1002,40 +1048,35 @@ $('#authBtn').onclick = () => {
     </form>
   `);
 
-  $('#loginForm').onsubmit = e => {
+  $('#loginForm').onsubmit = async e => {
     e.preventDefault();
     const idVal = $('#loginUser').value.trim().toLowerCase();
     const passVal = $('#loginPass').value;
 
-    const matched = DEMO_ACCOUNTS.find(
-      a => (a.email.toLowerCase() === idVal || a.user.toLowerCase() === idVal) && a.pass === passVal
-    );
-
-    if (!matched) {
-      $('#loginHint').textContent = 'Username/email atau password salah.';
+    let authenticatedUser;
+    try {
+      const apiRes = await callBackend('login', { identifier: idVal, password: passVal });
+      authenticatedUser = apiRes.user;
+    } catch (error) {
+      $('#loginHint').textContent = error.message;
       return;
     }
 
-    state.user = {
-      user: matched.user,
-      email: matched.email,
-      name: matched.name,
-      role: matched.role
-    };
+    state.user = authenticatedUser;
     saveStorage('toptap_user', state.user);
     syncAuthUI();
     renderOrderForm();
     closeModal();
 
-    if (matched.role === 'admin') {
+    if (authenticatedUser.role === 'admin') {
       renderAdminDashboard();
       switchPage('admin');
     }
   };
 };
 
-// CUSTOMER SERVICE FORM
-$('#csForm').onsubmit = e => {
+// CUSTOMER SERVICE FORM -> SIMPAN KE DATABASE BACKEND
+$('#csForm').onsubmit = async e => {
   e.preventDefault();
   const ticketId = 'CS-' + Math.floor(10000 + Math.random() * 90000);
   const newTicket = {
@@ -1045,6 +1086,14 @@ $('#csForm').onsubmit = e => {
     msg: $('#csMsg').value.trim(),
     time: new Date().toLocaleString('id-ID', { day: '2-digit', month: 'short', year: 'numeric', hour: '2-digit', minute: '2-digit' }) + ' WIB'
   };
+
+  try {
+    await callBackend('create_ticket', newTicket);
+  } catch (error) {
+    window.alert(error.message);
+    return;
+  }
+
   TICKETS.unshift(newTicket);
   saveStorage('toptap_tickets', TICKETS);
   renderAdminDashboard();
@@ -1052,7 +1101,7 @@ $('#csForm').onsubmit = e => {
   openModal(`
     <h3>Tiket Bantuan Terkirim</h3>
     <p class="sub">Nomor Tiket: <b>${ticketId}</b></p>
-    <p style="font-size:14px;color:var(--mute)">Halo <b>${newTicket.name}</b>, laporanmu sudah diterima tim Customer Service TopTap dan tercatat di Dashboard Admin.</p>
+    <p style="font-size:14px;color:var(--mute)">Halo <b>${newTicket.name}</b>, laporanmu sudah diterima tim Customer Service TopTap dan tercatat di database.</p>
     <div class="btns"><button type="button" class="btn btn-lime" data-close>Selesai</button></div>
   `);
   $('#csForm').reset();
@@ -1081,18 +1130,44 @@ document.addEventListener('keydown', e => {
   }
 });
 
-// INISIALISASI AWAL
-syncAuthUI();
-renderOrderForm();
-renderGames();
-renderLeaderboard();
-renderArticles();
-renderRecentChips();
-renderAdminDashboard();
-showTransaction(TRANSACTIONS[0].inv);
-appendChatMessage('admin', 'Halo! Selamat datang di <b>TopTap Support</b> 👋 Ada kendala top up atau ingin cek status invoice?');
+// INISIALISASI AWAL & SINKRONISASI DATA DARI DATABASE
+async function initApp() {
+  renderGames();
+  renderLeaderboard();
+  renderArticles();
 
-const initialHash = location.hash.replace('#', '');
-if (VALID_PAGES.includes(initialHash)) {
-  switchPage(initialHash, false);
+  try {
+    const serverData = await callBackend('init');
+    TRANSACTIONS = serverData.transactions;
+    TICKETS = serverData.tickets;
+    saveStorage('toptap_transactions', TRANSACTIONS);
+    saveStorage('toptap_tickets', TICKETS);
+  } catch (error) {
+    window.alert(error.message);
+  }
+
+  try {
+    const sessionData = await callBackend('session');
+    state.user = sessionData.user;
+    saveStorage('toptap_user', state.user);
+  } catch (error) {
+    state.user = null;
+    window.alert(error.message);
+  }
+
+  syncAuthUI();
+  renderOrderForm();
+  renderRecentChips();
+  renderAdminDashboard();
+  if (TRANSACTIONS.length) {
+    showTransaction(TRANSACTIONS[0].inv);
+  }
+  appendChatMessage('admin', 'Halo! Selamat datang di <b>TopTap Support</b> 👋 Ada kendala top up atau ingin cek status invoice?');
+
+  const initialHash = location.hash.replace('#', '');
+  if (VALID_PAGES.includes(initialHash)) {
+    switchPage(initialHash, false);
+  }
 }
+
+initApp();
